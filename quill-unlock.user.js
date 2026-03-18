@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Quill Unlock Clipboard + Auto Copy Question + Auto Submit
 // @namespace    https://quill.org/
-// @version      1.3.0
+// @version      1.4.0
 // @description  Unlock copy/paste, auto-copy full current question details, and auto-submit/advance after paste on Quill.
 // @author       Greystudios
 // @match        *://*.quill.org/*
@@ -28,21 +28,31 @@
     submitInProgress: false,
   };
 
-  // Heuristics for first/second Quill action buttons.
+  // Heuristics for Quill action buttons.
   const SUBMIT_TEXT = /(submit|check answer|check|done)/i;
   const ADVANCE_TEXT = /(continue|next|try another|got it|keep going)/i;
 
-  // Heuristics for locating visible prompt/cue/instruction text in DOM fallback mode.
+  // Selectors targeting the real Quill diagnostic DOM structure, ordered by specificity.
   const PROMPT_SELECTOR_CANDIDATES = [
-    '[data-testid*="prompt" i]',
+    '.draft-js p',
+    '.sentence-fragments p',
+    '[class*="draft-js"] p',
+    '.student-container-inner-diagnostic .draft-js',
     '[class*="prompt" i]',
     '[class*="sentence" i]',
-    '[class*="question" i]',
-    'main p',
-    'main h1',
-    'main h2',
-    'main div',
+    '.student-container p',
   ];
+
+  // Selectors for the instruction/feedback text.
+  const INSTRUCTION_SELECTORS = [
+    '.student-feedback-inner-container p',
+    '.student-feedback-container p',
+    '[class*="feedback"] p',
+    '.feedback-row p',
+  ];
+
+  // Textarea selector for the answer input.
+  const TEXTAREA_SELECTOR = 'textarea.connect-text-area, textarea[class*="connect"], .student.text-editor textarea';
 
   function log(...args) {
     console.log('[Quill Unlock+Copy+Submit]', ...args);
@@ -166,43 +176,70 @@
     }
   }
 
-  // Fallback: extract currently visible prompt/cues from DOM if session endpoint fails.
-  function extractDomQuestionPayload() {
-    const candidates = [];
+  // Extracts the prompt text from the actual Quill DOM structure.
+  // Handles bold words wrapped in <strong> tags (e.g., words to correct).
+  function extractDomPromptText() {
     for (const selector of PROMPT_SELECTOR_CANDIDATES) {
       try {
-        for (const el of document.querySelectorAll(selector)) {
+        const els = document.querySelectorAll(selector);
+        for (const el of els) {
           const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          // Skip screenreader-only elements and very short text
           if (!text || text.length < 10) continue;
-          // Accept text containing blanks, question marks, or reasonable length prompts
-          if (text.includes('___') || /\?/.test(text) || text.length >= 25) {
-            candidates.push(text);
+          if (el.classList?.contains('screenreader-instructions')) continue;
+          if (el.classList?.contains('sr-only')) continue;
+          // Accept prompts: they typically contain sentence content
+          if (text.length >= 20 || text.includes('.') || text.includes('___')) {
+            return text;
           }
         }
-      } catch (_) {
-        // Selector may be invalid in some browsers
-      }
-      if (candidates.length) break;
+      } catch (_) {}
     }
+    return '';
+  }
 
-    const prompt = candidates.find((t) => t.includes('___')) || candidates[0] || '';
+  // Extracts bold/highlighted words from the prompt (these are the cues to correct).
+  function extractDomBoldWords() {
+    const boldWords = [];
+    const containers = document.querySelectorAll('.draft-js, .sentence-fragments, .student-container-inner-diagnostic');
+    for (const container of containers) {
+      const strongs = container.querySelectorAll('strong, b, [class*="bold"]');
+      for (const el of strongs) {
+        const word = (el.textContent || '').trim();
+        if (word && word.length <= 40 && !boldWords.includes(word)) {
+          boldWords.push(word);
+        }
+      }
+      if (boldWords.length) break;
+    }
+    return boldWords;
+  }
+
+  // Extracts instruction/feedback text from the Quill DOM.
+  function extractDomInstructions() {
+    for (const selector of INSTRUCTION_SELECTORS) {
+      try {
+        const els = document.querySelectorAll(selector);
+        for (const el of els) {
+          const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text && text.length >= 10) return text;
+        }
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  // Builds a complete question payload from DOM elements.
+  function extractDomQuestionPayload() {
+    const prompt = extractDomPromptText();
     if (!prompt) return '';
 
-    const cueCandidates = Array.from(document.querySelectorAll('button, [role="button"], li, label, span'))
-      .map((el) => (el.textContent || '').trim())
-      .filter((t) => t && t.length > 1 && t.length <= 40 && !/[.?!]{2,}/.test(t));
-
-    const seen = new Set();
-    const cues = [];
-    for (const text of cueCandidates) {
-      if (seen.has(text)) continue;
-      seen.add(text);
-      cues.push(text);
-      if (cues.length >= 8) break;
-    }
+    const boldWords = extractDomBoldWords();
+    const instructions = extractDomInstructions();
 
     const parts = [prompt];
-    if (cues.length) parts.push(cues.join('\n'));
+    if (boldWords.length) parts.push('Bold words: ' + boldWords.join(', '));
+    if (instructions) parts.push(instructions);
     return parts.join('\n\n').trim();
   }
 
@@ -274,7 +311,6 @@
     }
     const cmsUid = tryInferUidFromCmsUrl(url);
     if (cmsUid) {
-      // If session is unavailable, infer active question from CMS preload request.
       if (state.session404Seen) {
         resetForNewQuestion(cmsUid);
       }
@@ -341,8 +377,10 @@
   }
 
   // Clears inline copy/paste blockers and restores selection.
+  // Only targets elements within the main content area to avoid scanning the entire DOM.
   function unlockInlineHandlers(root = document) {
-    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    const scope = root.querySelector?.('.activity-container') || root;
+    const nodes = scope.querySelectorAll ? scope.querySelectorAll('*') : [];
     for (const el of nodes) {
       el.oncopy = null;
       el.oncut = null;
@@ -376,8 +414,13 @@
   function isSuspiciousClipboardBlocker(type, listener) {
     if (typeof type !== 'string' || typeof listener !== 'function') return false;
     if (!/^(copy|cut|paste|contextmenu|selectstart|keydown|keyup)$/.test(type)) return false;
-    const source = Function.prototype.toString.call(listener);
-    return /preventDefault\s*\(|return\s+false|stopImmediatePropagation\s*\(/.test(source);
+    try {
+      const source = Function.prototype.toString.call(listener);
+      return /preventDefault\s*\(|return\s+false|stopImmediatePropagation\s*\(/.test(source);
+    } catch (_) {
+      // toString may throw for bound/native functions in strict CSP
+      return false;
+    }
   }
 
   // Prevents registration of likely blocker listeners.
@@ -385,7 +428,6 @@
     const nativeAdd = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function (type, listener, options) {
       if (isSuspiciousClipboardBlocker(type, listener)) {
-        // Skip registration entirely instead of registering an empty function
         return;
       }
       return nativeAdd.call(this, type, listener, options);
@@ -440,43 +482,74 @@
     return clicked;
   }
 
-  function findSubmitButton() {
-    const { submitLike } = findActionButtons();
-    return submitLike.length > 0 ? submitLike : null;
-  }
-
-  function nearestFormSubmit() {
-    const active = document.activeElement;
-    if (!active) return false;
-    const form = active.closest ? active.closest('form') : null;
-    if (form) {
-      if (typeof form.requestSubmit === 'function') {
-        form.requestSubmit();
-        return true;
+  // Finds the Quill submit button directly by its known class structure.
+  function findQuillSubmitButton() {
+    // Target the specific Quill submit button in the question-button-group
+    const group = document.querySelector('.question-button-group');
+    if (group) {
+      const btn = group.querySelector('button.quill-button');
+      if (btn && !isDisabled(btn) && visible(btn) && SUBMIT_TEXT.test(buttonText(btn))) {
+        return btn;
       }
     }
-    // Fall back to clicking any visible submit button
-    const buttons = findSubmitButton();
-    return buttons ? clickBest(buttons) : false;
+    // Fall back to generic search
+    const { submitLike } = findActionButtons();
+    return submitLike[0] || null;
+  }
+
+  // Gets the active textarea where answers are typed.
+  function getAnswerTextarea() {
+    return document.querySelector(TEXTAREA_SELECTOR);
+  }
+
+  // Triggers React-compatible input event so React state picks up pasted/typed values.
+  function triggerReactInput(textarea) {
+    if (!textarea) return;
+    // React 16+ uses a native input event setter trick to update controlled components
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype, 'value'
+    )?.set;
+    if (nativeInputValueSetter) {
+      nativeInputValueSetter.call(textarea, textarea.value);
+    }
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    textarea.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   async function retrySubmitForPaste() {
-    // Guard against concurrent submit loops
     if (state.submitInProgress) return false;
     state.submitInProgress = true;
 
     try {
-      // Wait a frame for the paste content to settle into the input field
+      // Wait for paste content to settle into the textarea
+      // Multiple frames needed for React's synthetic event system to process
+      await new Promise((resolve) => setTimeout(resolve, 50));
       await new Promise((resolve) => requestAnimationFrame(resolve));
 
-      const maxAttempts = 8;
-      const intervalMs = 250;
+      const textarea = getAnswerTextarea();
+      if (textarea) {
+        // Ensure React sees the pasted value
+        triggerReactInput(textarea);
+        // Give React another tick to update state
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+
+      const maxAttempts = 10;
+      const intervalMs = 300;
 
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        // Wait for textarea to have content before attempting submit
+        const ta = getAnswerTextarea();
+        if (ta && !ta.value.trim()) {
+          await new Promise((resolve) => setTimeout(resolve, intervalMs));
+          continue;
+        }
+
         const now = Date.now();
-        if (now - state.lastSubmitAt >= 160) {
-          const didSubmit = nearestFormSubmit() || clickBest(findActionButtons().submitLike);
-          if (didSubmit) {
+        if (now - state.lastSubmitAt >= 200) {
+          const submitBtn = findQuillSubmitButton();
+          if (submitBtn) {
+            submitBtn.click();
             state.lastSubmitAt = now;
             if (state.currentQuestionUid) {
               state.pendingAdvanceQuestionUid = state.currentQuestionUid;
@@ -494,14 +567,19 @@
     }
   }
 
-  function onPasteCapture() {
-    void retrySubmitForPaste();
+  function onPasteCapture(event) {
+    // Only auto-submit when pasting into the answer textarea
+    const target = event.target;
+    if (target && (target.matches?.(TEXTAREA_SELECTOR) || target.closest?.('.text-editor'))) {
+      void retrySubmitForPaste();
+    }
   }
 
   // Adds a manual copy button so clipboard writes happen from a guaranteed user gesture.
   function ensureCopyButton() {
     if (state.copyButtonEl && document.contains(state.copyButtonEl)) return;
-    const container = document.body || document.documentElement;
+    const container = document.body;
+    if (!container) return;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = 'Copy Quill Question';
@@ -521,7 +599,7 @@
     ].join(';');
     btn.addEventListener('click', async () => {
       await maybeCopyCurrentQuestion();
-      if (!state.currentQuestionUid) {
+      if (!state.currentQuestionUid || !state.copiedQuestionUids.has(state.currentQuestionUid)) {
         await maybeCopyFromDomFallback();
       }
     });
@@ -535,7 +613,7 @@
     const key = (event.key || '').toLowerCase();
     if (key !== 'c') return;
     await maybeCopyCurrentQuestion();
-    if (!state.currentQuestionUid) {
+    if (!state.currentQuestionUid || !state.copiedQuestionUids.has(state.currentQuestionUid)) {
       await maybeCopyFromDomFallback();
     }
   }
@@ -553,7 +631,7 @@
       if (state.session404Seen) {
         void maybeCopyFromDomFallback();
       }
-    }, 100);
+    }, 150);
   }
 
   function boot() {
@@ -564,7 +642,6 @@
     ['copy', 'cut', 'contextmenu', 'selectstart'].forEach((type) => {
       window.addEventListener(type, allowClipboardEvents, true);
     });
-    // Keyboard shortcut unblocking for copy/cut (not paste)
     ['keydown', 'keyup'].forEach((type) => {
       window.addEventListener(type, allowClipboardEvents, true);
     });
@@ -589,7 +666,7 @@
     const observer = new MutationObserver(onMutation);
     observer.observe(document.documentElement, { childList: true, subtree: true });
 
-    log('Initialized v1.3.0');
+    log('Initialized v1.4.0');
   }
 
   boot();
